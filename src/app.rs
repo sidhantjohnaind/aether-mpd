@@ -24,6 +24,102 @@ pub enum VisualizerMode {
     Off,
 }
 
+#[derive(Clone, Debug)]
+pub struct SavedWindowState {
+    pub mini_mode: bool,
+    pub mini_pos: Option<[f32; 2]>,
+    pub full_pos: Option<[f32; 2]>,
+    pub full_size: Option<[f32; 2]>,
+}
+
+impl Default for SavedWindowState {
+    fn default() -> Self {
+        Self {
+            mini_mode: false,
+            mini_pos: Some([150.0, 100.0]),
+            full_pos: Some([150.0, 100.0]),
+            full_size: Some([1180.0, 740.0]),
+        }
+    }
+}
+
+pub fn state_file_path() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("window_state.ini");
+        }
+    }
+    std::path::PathBuf::from("window_state.ini")
+}
+
+pub fn load_window_state() -> SavedWindowState {
+    let mut state = SavedWindowState::default();
+    let path = state_file_path();
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return state;
+    };
+
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "mini_mode" => {
+                    if let Ok(b) = v.parse::<bool>() {
+                        state.mini_mode = b;
+                    }
+                }
+                "mini_pos" => {
+                    if let Some((x_str, y_str)) = v.split_once(',') {
+                        if let (Ok(x), Ok(y)) = (x_str.trim().parse::<f32>(), y_str.trim().parse::<f32>()) {
+                            if x > -2000.0 && x < 10000.0 && y > -2000.0 && y < 10000.0 {
+                                state.mini_pos = Some([x, y]);
+                            }
+                        }
+                    }
+                }
+                "full_pos" => {
+                    if let Some((x_str, y_str)) = v.split_once(',') {
+                        if let (Ok(x), Ok(y)) = (x_str.trim().parse::<f32>(), y_str.trim().parse::<f32>()) {
+                            if x > -2000.0 && x < 10000.0 && y > -2000.0 && y < 10000.0 {
+                                state.full_pos = Some([x, y]);
+                            }
+                        }
+                    }
+                }
+                "full_size" => {
+                    if let Some((w_str, h_str)) = v.split_once(',') {
+                        if let (Ok(w), Ok(h)) = (w_str.trim().parse::<f32>(), h_str.trim().parse::<f32>()) {
+                            if w >= 880.0 && w < 10000.0 && h >= 580.0 && h < 10000.0 {
+                                state.full_size = Some([w, h]);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    state
+}
+
+pub fn save_window_state_to_file(state: &SavedWindowState) {
+    let path = state_file_path();
+    let mut out = String::new();
+    out.push_str(&format!("mini_mode={}\n", state.mini_mode));
+    if let Some([x, y]) = state.mini_pos {
+        out.push_str(&format!("mini_pos={:.1},{:.1}\n", x, y));
+    }
+    if let Some([x, y]) = state.full_pos {
+        out.push_str(&format!("full_pos={:.1},{:.1}\n", x, y));
+    }
+    if let Some([w, h]) = state.full_size {
+        out.push_str(&format!("full_size={:.1},{:.1}\n", w, h));
+    }
+    let _ = std::fs::write(path, out);
+}
+
 pub struct MpdApp {
     mpd: MpdHandle,
 
@@ -95,10 +191,20 @@ pub struct MpdApp {
     scroll_to_playing: bool,
     last_status_received: Instant,
     mini_mode_frames: u32,
+    pub mini_pos: Option<Pos2>,
+    pub full_pos: Option<Pos2>,
+    pub full_size: Option<Vec2>,
+    last_saved_state: Option<(bool, Option<Pos2>, Option<Pos2>, Option<Vec2>)>,
 }
 
 impl MpdApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let saved_win = load_window_state();
+        let mini_mode = saved_win.mini_mode;
+        let mini_pos = saved_win.mini_pos.map(|[x, y]| Pos2::new(x, y));
+        let full_pos = saved_win.full_pos.map(|[x, y]| Pos2::new(x, y));
+        let full_size = saved_win.full_size.map(|[w, h]| Vec2::new(w, h));
+
         let mpd = MpdHandle::new();
 
         let default_host = "192.168.29.3".to_string();
@@ -123,9 +229,13 @@ impl MpdApp {
             stats: MpdStats::default(),
 
             active_tab: ActiveTab::NowPlayingQueue,
-            mini_mode: false,
+            mini_mode,
             last_status_received: Instant::now(),
-            mini_mode_frames: 0,
+            mini_mode_frames: if mini_mode { 2 } else { 0 },
+            mini_pos,
+            full_pos,
+            full_size,
+            last_saved_state: None,
 
             art_textures: HashMap::new(),
             current_art_texture: None,
@@ -344,7 +454,46 @@ impl MpdApp {
         }
     }
 
+    pub fn save_window_state(&mut self) {
+        let current = (
+            self.mini_mode,
+            self.mini_pos,
+            self.full_pos,
+            self.full_size,
+        );
+        if self.last_saved_state.as_ref() == Some(&current) {
+            return;
+        }
+        self.last_saved_state = Some(current);
+
+        let state = SavedWindowState {
+            mini_mode: self.mini_mode,
+            mini_pos: self.mini_pos.map(|p| [p.x, p.y]),
+            full_pos: self.full_pos.map(|p| [p.x, p.y]),
+            full_size: self.full_size.map(|s| [s.x, s.y]),
+        };
+        save_window_state_to_file(&state);
+    }
+
     pub fn set_mini_mode(&mut self, ctx: &egui::Context, mini: bool) {
+        if self.mini_mode == mini {
+            return;
+        }
+
+        // Save current position of the mode we are leaving
+        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+            if self.mini_mode && rect.height() <= 55.0 {
+                self.mini_pos = Some(rect.min);
+            } else if !self.mini_mode && rect.height() > 200.0 {
+                self.full_pos = Some(rect.min);
+                if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
+                    if inner.height() > 200.0 {
+                        self.full_size = Some(inner.size());
+                    }
+                }
+            }
+        }
+
         self.mini_mode = mini;
         if mini {
             self.mini_mode_frames = 15;
@@ -354,11 +503,19 @@ impl MpdApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320.0, 42.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(680.0, 44.0)));
+            if let Some(pos) = self.mini_pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(880.0, 580.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 740.0)));
+            let size = self.full_size.unwrap_or(egui::vec2(1180.0, 740.0));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            if let Some(pos) = self.full_pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
         }
+        self.save_window_state();
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
@@ -485,6 +642,45 @@ impl eframe::App for MpdApp {
 
         ctx.request_repaint_after(Duration::from_millis(if self.status.state == PlayState::Play { 33 } else { 100 }));
 
+        // Track and remember window positions when moved or resized
+        let outer_rect = ctx.input(|i| i.viewport().outer_rect);
+        let inner_rect = ctx.input(|i| i.viewport().inner_rect);
+
+        if let Some(rect) = outer_rect {
+            if rect.min.x > -2000.0 && rect.min.y > -2000.0 {
+                if self.mini_mode {
+                    if self.mini_mode_frames == 0 && rect.height() <= 55.0 {
+                        let moved = self.mini_pos.map(|p| (p - rect.min).length() > 2.0).unwrap_or(true);
+                        if moved {
+                            self.mini_pos = Some(rect.min);
+                            self.save_window_state();
+                        }
+                    }
+                } else {
+                    if rect.height() > 200.0 {
+                        let moved = self.full_pos.map(|p| (p - rect.min).length() > 2.0).unwrap_or(true);
+                        let mut changed = false;
+                        if moved {
+                            self.full_pos = Some(rect.min);
+                            changed = true;
+                        }
+                        if let Some(inner) = inner_rect {
+                            if inner.height() > 200.0 {
+                                let resized = self.full_size.map(|s| (s - inner.size()).length() > 2.0).unwrap_or(true);
+                                if resized {
+                                    self.full_size = Some(inner.size());
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            self.save_window_state();
+                        }
+                    }
+                }
+            }
+        }
+
         // Mini Mode View (Floating Compact Line Bar)
         if self.mini_mode {
             let win_h = ctx.screen_rect().height();
@@ -498,6 +694,9 @@ impl eframe::App for MpdApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(320.0, 42.0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(680.0, 44.0)));
+                if let Some(pos) = self.mini_pos {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                }
                 ctx.request_repaint();
             }
             self.render_mini_mode(ctx);

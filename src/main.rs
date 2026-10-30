@@ -24,14 +24,30 @@ fn main() {
         std::env::set_var("NvCameraEnable", "0");
     }
 
-    let viewport = egui::ViewportBuilder::default()
+    let win_state = app::load_window_state();
+
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("MPD Controller — Hi-Fi Music Client")
-        .with_inner_size([1180.0, 740.0])
-        .with_min_inner_size([320.0, 42.0])
-        .with_position([150.0, 100.0])
-        .with_window_level(egui::WindowLevel::AlwaysOnTop)
         .with_visible(true)
         .with_active(true);
+
+    if win_state.mini_mode {
+        let pos = win_state.mini_pos.unwrap_or([150.0, 100.0]);
+        viewport = viewport
+            .with_decorations(false)
+            .with_inner_size([680.0, 44.0])
+            .with_min_inner_size([320.0, 42.0])
+            .with_position(pos)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+    } else {
+        let pos = win_state.full_pos.unwrap_or([150.0, 100.0]);
+        let size = win_state.full_size.unwrap_or([1180.0, 740.0]);
+        viewport = viewport
+            .with_decorations(true)
+            .with_inner_size(size)
+            .with_min_inner_size([880.0, 580.0])
+            .with_position(pos);
+    }
 
     let native_options = eframe::NativeOptions {
         viewport,
