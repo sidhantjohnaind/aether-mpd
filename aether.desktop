@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Aether MPD
+Comment=Modern Bit-Perfect MPD Desktop Controller
+Exec=aether-mpd
+Icon=aether-mpd
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=MPD;Music;Player;Audio;
+StartupWMClass=mpd-controller

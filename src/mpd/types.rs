@@ -145,3 +145,23 @@ pub enum ConnectionStatus {
     Connected { version: String, address: String },
     Error(String),
 }
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AlbumCardData {
+    pub name: String,
+    pub artist: String,
+    pub year: String,
+    pub genre: String,
+    pub track_count: u32,
+    pub total_duration: f64,
+    pub sample_file: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArtistCardData {
+    pub name: String,
+    pub album_count: u32,
+    pub track_count: u32,
+    pub sample_file: String,
+}
+

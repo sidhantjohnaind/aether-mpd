@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,6 +53,11 @@ pub enum MpdCommand {
     Search(String),
     UpdateDb,
     SendRaw(String),
+    PlayAll,
+    PlayArtist(String),
+    AddArtist(String),
+    PlayAlbum(String),
+    AddAlbum(String),
 }
 
 #[derive(Debug, Clone)]
@@ -59,10 +66,11 @@ pub enum MpdEvent {
     ConnectionChanged(ConnectionStatus),
     StatusUpdated(MpdStatus),
     CurrentSongUpdated(Option<MpdSong>),
-    AlbumArtLoaded { file: String, data: Option<Vec<u8>> },
+    AlbumArtLoaded { file: String, width: usize, height: usize, rgba: Vec<u8> },
+    AlbumArtFailed { file: String },
     QueueUpdated(Vec<MpdSong>),
-    ArtistsLoaded(Vec<String>),
-    AllAlbumsLoaded(Vec<String>),
+    ArtistsLoaded(Vec<ArtistCardData>),
+    AllAlbumsLoaded(Vec<AlbumCardData>),
     AlbumsLoaded { artist: String, albums: Vec<String> },
     AlbumTracksLoaded { album: String, tracks: Vec<MpdSong> },
     PlaylistsLoaded(Vec<String>),
@@ -289,6 +297,168 @@ fn escape_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+pub fn cache_art_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("cache").join("art");
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let p_proj = PathBuf::from("D:\\Programming\\mpd-controller\\cache\\art");
+        if p_proj.exists() {
+            return p_proj;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(cache_home) = std::env::var("XDG_CACHE_HOME") {
+            let p = PathBuf::from(cache_home).join("mpd-controller").join("art");
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        } else if let Ok(home) = std::env::var("HOME") {
+            let p = PathBuf::from(home).join(".cache").join("mpd-controller").join("art");
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        }
+    }
+    let p = PathBuf::from("cache").join("art");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+pub fn hash_art_file(file: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in file.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}.jpg", hash)
+}
+
+fn handle_fetch_art(conn: &mut MpdConnection, uri: &str, event_tx: &Sender<MpdEvent>) {
+    let cache_dir = cache_art_dir();
+    let cache_file = cache_dir.join(hash_art_file(uri));
+
+    // 1. Check disk cache first
+    if cache_file.exists() {
+        if let Ok(bytes) = std::fs::read(&cache_file) {
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                let rgba = img.to_rgba8();
+                let width = rgba.width() as usize;
+                let height = rgba.height() as usize;
+                let _ = event_tx.send(MpdEvent::AlbumArtLoaded {
+                    file: uri.to_string(),
+                    width,
+                    height,
+                    rgba: rgba.into_raw(),
+                });
+                return;
+            }
+        }
+    }
+
+    // 2. Fetch from MPD server
+    if let Some(bytes) = conn.get_album_art(uri) {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let thumb = img.thumbnail(320, 320);
+            let rgba = thumb.to_rgba8();
+            let width = rgba.width() as usize;
+            let height = rgba.height() as usize;
+
+            // Save downscaled thumbnail to disk cache
+            let _ = thumb.save(&cache_file);
+
+            let _ = event_tx.send(MpdEvent::AlbumArtLoaded {
+                file: uri.to_string(),
+                width,
+                height,
+                rgba: rgba.into_raw(),
+            });
+            return;
+        }
+    }
+
+    let _ = event_tx.send(MpdEvent::AlbumArtFailed {
+        file: uri.to_string(),
+    });
+}
+
+fn fetch_all_library_items(conn: &mut MpdConnection, event_tx: &Sender<MpdEvent>) {
+    if let Ok(lines) = conn.execute_command("search \"(file != '')\"") {
+        let songs = parse_songs(&lines);
+        let mut albums_map: BTreeMap<String, AlbumCardData> = BTreeMap::new();
+        let mut artists_map: BTreeMap<String, (HashSet<String>, u32, String)> = BTreeMap::new();
+
+        for song in &songs {
+            let album_name = if !song.album.is_empty() {
+                song.album.clone()
+            } else {
+                "Unknown Album".to_string()
+            };
+
+            let album_artist = if !song.album_artist.is_empty() {
+                song.album_artist.clone()
+            } else {
+                song.display_artist().to_string()
+            };
+            let track_artist = song.display_artist().to_string();
+
+            let entry = albums_map.entry(album_name.clone()).or_insert_with(|| AlbumCardData {
+                name: album_name.clone(),
+                artist: album_artist.clone(),
+                year: song.date.clone(),
+                genre: song.genre.clone(),
+                track_count: 0,
+                total_duration: 0.0,
+                sample_file: song.file.clone(),
+            });
+            if !song.album_artist.is_empty() && entry.artist != song.album_artist {
+                entry.artist = song.album_artist.clone();
+            }
+            entry.track_count += 1;
+            entry.total_duration += song.duration;
+            if entry.sample_file.is_empty() && !song.file.is_empty() {
+                entry.sample_file = song.file.clone();
+            }
+            if entry.year.is_empty() && !song.date.is_empty() {
+                entry.year = song.date.clone();
+            }
+            if entry.genre.is_empty() && !song.genre.is_empty() {
+                entry.genre = song.genre.clone();
+            }
+
+            let art_entry = artists_map.entry(track_artist.clone()).or_insert_with(|| {
+                (HashSet::new(), 0, song.file.clone())
+            });
+            art_entry.0.insert(album_name);
+            art_entry.1 += 1;
+            if art_entry.2.is_empty() && !song.file.is_empty() {
+                art_entry.2 = song.file.clone();
+            }
+        }
+
+        let mut albums: Vec<AlbumCardData> = albums_map.into_values().collect();
+        albums.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let _ = event_tx.send(MpdEvent::AllAlbumsLoaded(albums));
+
+        let mut artists: Vec<ArtistCardData> = artists_map.into_iter().map(|(name, (albs, tracks, sample))| {
+            ArtistCardData {
+                name,
+                album_count: albs.len() as u32,
+                track_count: tracks,
+                sample_file: sample,
+            }
+        }).collect();
+        artists.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let _ = event_tx.send(MpdEvent::ArtistsLoaded(artists));
+    }
+}
+
+
 fn run_mpd_worker(cmd_rx: Receiver<MpdCommand>, event_tx: Sender<MpdEvent>) {
     let mut conn: Option<MpdConnection> = None;
     let mut last_status_poll = Instant::now();
@@ -514,26 +684,17 @@ fn run_mpd_worker(cmd_rx: Receiver<MpdCommand>, event_tx: Sender<MpdEvent>) {
                 }
                 MpdCommand::FetchAlbumArt(uri) => {
                     if let Some(ref mut c) = conn {
-                        let art_data = c.get_album_art(&uri);
-                        let _ = event_tx.send(MpdEvent::AlbumArtLoaded { file: uri, data: art_data });
+                        handle_fetch_art(c, &uri, &event_tx);
                     }
                 }
                 MpdCommand::ListArtists => {
                     if let Some(ref mut c) = conn {
-                        if let Ok(lines) = c.execute_command("list artist") {
-                            let mut artists = parse_list_values(&lines, "Artist");
-                            artists.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-                            let _ = event_tx.send(MpdEvent::ArtistsLoaded(artists));
-                        }
+                        fetch_all_library_items(c, &event_tx);
                     }
                 }
                 MpdCommand::ListAllAlbums => {
                     if let Some(ref mut c) = conn {
-                        if let Ok(lines) = c.execute_command("list album") {
-                            let mut albums = parse_list_values(&lines, "Album");
-                            albums.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-                            let _ = event_tx.send(MpdEvent::AllAlbumsLoaded(albums));
-                        }
+                        fetch_all_library_items(c, &event_tx);
                     }
                 }
                 MpdCommand::ListAlbums(artist) => {
@@ -692,6 +853,80 @@ fn run_mpd_worker(cmd_rx: Receiver<MpdCommand>, event_tx: Sender<MpdEvent>) {
                         });
                     }
                 }
+                MpdCommand::PlayAll => {
+                    if let Some(ref mut c) = conn {
+                        let _ = c.execute_simple("clear");
+                        let _ = c.execute_simple("add \"\"");
+                        let _ = c.execute_simple("play");
+                        let _ = event_tx.send(MpdEvent::Notification("Playing all tracks in library".to_string()));
+                        poll_status(c, &event_tx, &mut last_playlist_version, &mut last_song_id, &mut last_song_file, &mut last_state);
+                        fetch_queue(c, &event_tx);
+                    }
+                }
+                MpdCommand::PlayArtist(artist) => {
+                    if let Some(ref mut c) = conn {
+                        let _ = c.execute_simple("clear");
+                        let cmd = format!("findadd artist \"{}\"", escape_str(&artist));
+                        match c.execute_simple(&cmd) {
+                            Ok(_) => {
+                                let _ = c.execute_simple("play");
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Playing artist: {}", artist)));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Play artist error: {}", e)));
+                            }
+                        }
+                        poll_status(c, &event_tx, &mut last_playlist_version, &mut last_song_id, &mut last_song_file, &mut last_state);
+                        fetch_queue(c, &event_tx);
+                    }
+                }
+                MpdCommand::AddArtist(artist) => {
+                    if let Some(ref mut c) = conn {
+                        let cmd = format!("findadd artist \"{}\"", escape_str(&artist));
+                        match c.execute_simple(&cmd) {
+                            Ok(_) => {
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Added artist to queue: {}", artist)));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Add artist error: {}", e)));
+                            }
+                        }
+                        poll_status(c, &event_tx, &mut last_playlist_version, &mut last_song_id, &mut last_song_file, &mut last_state);
+                        fetch_queue(c, &event_tx);
+                    }
+                }
+                MpdCommand::PlayAlbum(album) => {
+                    if let Some(ref mut c) = conn {
+                        let _ = c.execute_simple("clear");
+                        let cmd = format!("findadd album \"{}\"", escape_str(&album));
+                        match c.execute_simple(&cmd) {
+                            Ok(_) => {
+                                let _ = c.execute_simple("play");
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Playing album: {}", album)));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Play album error: {}", e)));
+                            }
+                        }
+                        poll_status(c, &event_tx, &mut last_playlist_version, &mut last_song_id, &mut last_song_file, &mut last_state);
+                        fetch_queue(c, &event_tx);
+                    }
+                }
+                MpdCommand::AddAlbum(album) => {
+                    if let Some(ref mut c) = conn {
+                        let cmd = format!("findadd album \"{}\"", escape_str(&album));
+                        match c.execute_simple(&cmd) {
+                            Ok(_) => {
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Added album to queue: {}", album)));
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(MpdEvent::Notification(format!("Add album error: {}", e)));
+                            }
+                        }
+                        poll_status(c, &event_tx, &mut last_playlist_version, &mut last_song_id, &mut last_song_file, &mut last_state);
+                        fetch_queue(c, &event_tx);
+                    }
+                }
             }
         }
 
@@ -782,12 +1017,7 @@ fn fetch_current_song(conn: &mut MpdConnection, event_tx: &Sender<MpdEvent>, las
         if let Some(ref s) = song {
             if *last_song_file != s.file {
                 *last_song_file = s.file.clone();
-                // Fetch cover art in worker thread
-                let art_data = conn.get_album_art(&s.file);
-                let _ = event_tx.send(MpdEvent::AlbumArtLoaded {
-                    file: s.file.clone(),
-                    data: art_data,
-                });
+                handle_fetch_art(conn, &s.file, event_tx);
             }
         }
         let _ = event_tx.send(MpdEvent::CurrentSongUpdated(song));
@@ -829,17 +1059,7 @@ fn refresh_all(
         fetch_queue(c, event_tx);
         fetch_outputs(c, event_tx);
         fetch_stats(c, event_tx);
-        // Also fetch initial artists and playlists
-        if let Ok(lines) = c.execute_command("list artist") {
-            let mut artists = parse_list_values(&lines, "Artist");
-            artists.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-            let _ = event_tx.send(MpdEvent::ArtistsLoaded(artists));
-        }
-        if let Ok(lines) = c.execute_command("list album") {
-            let mut albums = parse_list_values(&lines, "Album");
-            albums.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-            let _ = event_tx.send(MpdEvent::AllAlbumsLoaded(albums));
-        }
+        fetch_all_library_items(c, event_tx);
         if let Ok(lines) = c.execute_command("listplaylists") {
             let playlists = parse_list_values(&lines, "playlist");
             let _ = event_tx.send(MpdEvent::PlaylistsLoaded(playlists));

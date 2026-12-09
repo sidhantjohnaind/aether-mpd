@@ -1,5 +1,10 @@
 /target
+/cache
 *.log
 *.txt
-*.png
 *.ini
+*.bak
+*.exe
+mpd-controller-linux-*
+tab_*.png
+mpd_native_screenshot.png
