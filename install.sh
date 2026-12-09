@@ -17,7 +17,7 @@ fi
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
-BIN_URL="https://github.com/${REPO}/releases/latest/download/mpd-controller-linux-x86_64"
+BIN_URL="https://github.com/${REPO}/releases/latest/download/aether-mpd-linux-x86_64"
 ICON_URL="https://raw.githubusercontent.com/${REPO}/main/app_icon.png"
 
 if command -v curl >/dev/null 2>&1; then
@@ -43,7 +43,7 @@ Icon=aether-mpd
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 Keywords=MPD;Music;Player;Audio;
-StartupWMClass=mpd-controller
+StartupWMClass=Aether MPD
 EOF
 chmod +x "${APP_DIR}/aether-mpd.desktop"
 

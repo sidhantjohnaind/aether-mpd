@@ -5,6 +5,9 @@ fn main() {
         {
             let mut res = winres::WindowsResource::new();
             res.set_icon("app_icon.ico");
+            res.set("ProductName", "Aether MPD");
+            res.set("FileDescription", "Aether MPD — Music Player Daemon Controller");
+            res.set("OriginalFilename", "aether-mpd.exe");
             let _ = res.compile();
         }
     }

@@ -11,7 +11,7 @@ A fast, lightweight desktop **Music Player Daemon (MPD)** controller written in 
 ## One-Line Install
 
 ### Windows (PowerShell)
-Installs `mpd-controller.exe` from the latest release, creates Start Menu + Desktop shortcuts, and launches Aether MPD:
+Installs `aether-mpd.exe` from the latest release, creates Start Menu + Desktop shortcuts, and launches Aether MPD:
 ```powershell
 irm https://raw.githubusercontent.com/sidhantjohnaind/aether-mpd/main/install.ps1 | iex
 ```
@@ -22,7 +22,7 @@ Installs `aether-mpd` to `~/.local/bin/`, sets up the `.desktop` app launcher + 
 curl -fsSL https://raw.githubusercontent.com/sidhantjohnaind/aether-mpd/main/install.sh | bash
 ```
 
-> Or download binaries manually from [**Releases**](https://github.com/sidhantjohnaind/aether-mpd/releases/latest) (`mpd-controller.exe` / `mpd-controller-linux-x86_64`).
+> Or download binaries manually from [**Releases**](https://github.com/sidhantjohnaind/aether-mpd/releases/latest) (`aether-mpd.exe` / `aether-mpd-linux-x86_64`).
 
 ---
 
@@ -86,4 +86,4 @@ cargo build --release
 sudo apt install -y libx11-6 libxkbcommon0 libwayland-client0 libgl1
 ./build_linux.sh --install
 ```
-This builds `target/release/mpd-controller` and installs the binary and desktop entry (`aether.desktop` + `app_icon.png`) to `~/.local/bin/aether-mpd` and `~/.local/share/applications/`.
+This builds `target/release/aether-mpd` and installs the binary and desktop entry (`aether.desktop` + `app_icon.png`) to `~/.local/bin/aether-mpd` and `~/.local/share/applications/`.

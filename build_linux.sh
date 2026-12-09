@@ -14,12 +14,12 @@ echo "==> Note: Runtime shared libraries needed on X11/Wayland Linux:"
 echo "    Ubuntu/Debian: sudo apt install -y libx11-6 libxkbcommon0 libwayland-client0 libgl1"
 echo ""
 
-echo "==> Building release binary (aether / mpd-controller)..."
+echo "==> Building release binary (aether-mpd)..."
 cargo build --release
 
-BIN="target/release/mpd-controller"
+BIN="target/release/aether-mpd"
 if [ ! -f "$BIN" ] && [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    BIN="${CARGO_TARGET_DIR}/release/mpd-controller"
+    BIN="${CARGO_TARGET_DIR}/release/aether-mpd"
 fi
 
 echo "==> Built: $BIN"

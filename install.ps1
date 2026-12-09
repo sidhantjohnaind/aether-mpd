@@ -2,13 +2,13 @@ $ErrorActionPreference = 'Stop'
 
 $Repo = 'sidhantjohnaind/aether-mpd'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'AetherMPD'
-$ExePath = Join-Path $InstallDir 'mpd-controller.exe'
-$DownloadUrl = "https://github.com/$Repo/releases/latest/download/mpd-controller.exe"
+$ExePath = Join-Path $InstallDir 'aether-mpd.exe'
+$DownloadUrl = "https://github.com/$Repo/releases/latest/download/aether-mpd.exe"
 
 Write-Host "==> Installing Aether MPD to $InstallDir..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-$Running = Get-Process -Name 'mpd-controller' -ErrorAction SilentlyContinue
+$Running = Get-Process -Name 'aether-mpd', 'mpd-controller' -ErrorAction SilentlyContinue
 if ($Running) {
     Write-Host "==> Closing running instance..."
     $Running | Stop-Process -Force

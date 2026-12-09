@@ -5,6 +5,7 @@
 *.ini
 *.bak
 *.exe
+aether-mpd-linux-*
 mpd-controller-linux-*
 tab_*.png
 mpd_native_screenshot.png

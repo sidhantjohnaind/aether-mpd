@@ -7,4 +7,4 @@ Icon=aether-mpd
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 Keywords=MPD;Music;Player;Audio;
-StartupWMClass=mpd-controller
+StartupWMClass=Aether MPD

@@ -87,7 +87,7 @@ fn main() {
     let win_state = app::load_window_state();
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("MPD Controller — Hi-Fi Music Client")
+        .with_title("Aether MPD")
         .with_transparent(true)
         .with_visible(true)
         .with_active(true);
@@ -163,7 +163,7 @@ fn main() {
     let startup_custom = win_state.custom_accent;
 
     let _ = eframe::run_native(
-        "MPD Controller",
+        "Aether MPD",
         native_options,
         Box::new(move |cc| {
 

@@ -16,8 +16,8 @@ impl SmtcManager {
         }
 
         let config = PlatformConfig {
-            dbus_name: "mpd_controller",
-            display_name: "MPD Controller",
+            dbus_name: "aether_mpd",
+            display_name: "Aether MPD",
             hwnd: Some(hwnd),
         };
 
@@ -38,8 +38,8 @@ impl SmtcManager {
     #[cfg(not(target_os = "windows"))]
     pub fn new(_hwnd: *mut std::ffi::c_void) -> Option<Self> {
         let config = PlatformConfig {
-            dbus_name: "mpd_controller",
-            display_name: "MPD Controller",
+            dbus_name: "aether_mpd",
+            display_name: "Aether MPD",
             hwnd: None,
         };
 
