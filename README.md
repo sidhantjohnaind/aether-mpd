@@ -2,6 +2,42 @@
 
 A fast, lightweight desktop **Music Player Daemon (MPD)** controller written in **Rust** with `egui` / `eframe`, supporting **Windows** and **Linux (X11 & Wayland)**.
 
+<p align="center">
+  <img src="assets/screenshots/now-playing.png" alt="Aether MPD Now Playing and Queue" width="100%" />
+</p>
+
+---
+
+## One-Line Install
+
+### Windows (PowerShell)
+Installs `mpd-controller.exe` from the latest release, creates Start Menu + Desktop shortcuts, and launches Aether MPD:
+```powershell
+irm https://raw.githubusercontent.com/sidhantjohnaind/aether-mpd/main/install.ps1 | iex
+```
+
+### Ubuntu / Linux (`x86_64`)
+Installs `aether-mpd` to `~/.local/bin/`, sets up the `.desktop` app launcher + icon, and checks runtime libraries:
+```bash
+curl -fsSL https://raw.githubusercontent.com/sidhantjohnaind/aether-mpd/main/install.sh | bash
+```
+
+> Or download binaries manually from [**Releases**](https://github.com/sidhantjohnaind/aether-mpd/releases/latest) (`mpd-controller.exe` / `mpd-controller-linux-x86_64`).
+
+---
+
+## Screenshots
+
+### Floating Mini Modes
+| Compact Widget | Ultra-Thin Line Bar |
+| :---: | :---: |
+| <img src="assets/screenshots/mini-widget.png" alt="Compact Widget Mode" /> | <img src="assets/screenshots/mini-linebar.png" alt="Ultra-Thin Line Bar Mode" /> |
+
+### Library & Discovery
+| Albums Grid | Artists Explorer |
+| :---: | :---: |
+| <img src="assets/screenshots/albums.png" alt="Albums Grid View" /> | <img src="assets/screenshots/artists.png" alt="Artists Explorer View" /> |
+
 ---
 
 ## Features
@@ -36,27 +72,6 @@ A fast, lightweight desktop **Music Player Daemon (MPD)** controller written in 
 
 ---
 
-## Quick Start
-
-### Windows
-Download `mpd-controller.exe` from [Releases](https://github.com/sidhantjohnaind/aether-mpd/releases) and run it (or run `run.bat`).
-
-### Ubuntu / Linux (`x86_64`)
-Install runtime X11/Wayland/OpenGL shared libraries if not already present:
-
-```bash
-sudo apt install -y libx11-6 libxkbcommon0 libwayland-client0 libgl1
-```
-
-Download `mpd-controller-linux-x86_64` from [Releases](https://github.com/sidhantjohnaind/aether-mpd/releases), mark executable, and launch:
-
-```bash
-chmod +x ./mpd-controller-linux-x86_64
-./mpd-controller-linux-x86_64
-```
-
----
-
 ## Building from Source
 
 Requires **Rust 1.76+**.
@@ -68,6 +83,7 @@ cargo build --release
 
 ### Linux (Ubuntu / Debian / Arch / Fedora)
 ```bash
+sudo apt install -y libx11-6 libxkbcommon0 libwayland-client0 libgl1
 ./build_linux.sh --install
 ```
 This builds `target/release/mpd-controller` and installs the binary and desktop entry (`aether.desktop` + `app_icon.png`) to `~/.local/bin/aether-mpd` and `~/.local/share/applications/`.
