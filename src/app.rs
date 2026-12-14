@@ -771,7 +771,19 @@ impl MpdApp {
                     self.server_playlists = playlists;
                 }
                 MpdEvent::OutputsUpdated(outputs) => {
+                    let has_httpd = outputs.iter().any(|o| o.enabled && o.plugin == "httpd");
                     self.outputs = outputs;
+                    if has_httpd && self.vis_stream_url.trim().is_empty() && !self.host.trim().is_empty() {
+                        let auto_url = format!("http://{}:8000", self.host.trim());
+                        self.vis_stream_url = auto_url.clone();
+                        self.vis_stream_draft = auto_url;
+                        let desired = if self.visualizer_mode == VisualizerMode::Off {
+                            crate::visualizer::VisualizerSource::Procedural
+                        } else {
+                            self.vis_source
+                        };
+                        self.vis_engine.configure(desired, &self.vis_stream_url);
+                    }
                 }
                 MpdEvent::StatsUpdated(stats) => {
                     self.stats = stats;
@@ -3436,124 +3448,230 @@ impl MpdApp {
         });
     }
 
-    fn render_visualizer(&self, ui: &mut egui::Ui) {
+    fn render_visualizer(&mut self, ui: &mut egui::Ui) {
         let c = self.colors();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), egui::Sense::hover());
-        let center_y = rect.center().y;
+        let avail_h = ui.available_height();
+        let card_h = avail_h.clamp(84.0, 176.0);
+        let is_compact = card_h < 104.0;
 
-        let hover_info = if self.vis_snap.is_live {
-            let peak_str = if self.vis_snap.peak_freq_hz >= 1000.0 {
-                format!("{:.2} kHz", self.vis_snap.peak_freq_hz / 1000.0)
-            } else {
-                format!("{:.0} Hz", self.vis_snap.peak_freq_hz)
-            };
-            format!(
-                "Real-time FFT (32 Hz - 16 kHz)\nSource: {} • {}\nPeak Frequency: {}",
-                self.vis_snap.active_backend, self.vis_snap.status_msg, peak_str
-            )
-        } else {
-            format!(
-                "Visualizer: {} ({})\nConfigure real FFT source in Audio & DSP",
-                self.vis_source.short_label(),
-                self.vis_snap.status_msg
-            )
-        };
-        resp.on_hover_text(hover_info);
+        egui::Frame::none()
+            .fill(c.bg_recessed)
+            .rounding(Rounding::same(8.0))
+            .stroke(Stroke::new(1.0_f32, c.border))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
 
-        if self.visualizer_mode == VisualizerMode::Spectrum {
-            let bar_count = self.vis_bars.len().max(1);
-            let gap = 3.0;
-            let bar_w = ((rect.width() - (gap * (bar_count as f32 - 1.0))) / bar_count as f32).max(2.0);
-            let bar_color = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 200);
-            let peak_color = c.accent_hover;
+                // Top Telemetry Row (live source, peak Hz, quick Spectrum/Wave switch)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), egui::Sense::hover());
+                    let dot_col = if self.vis_snap.is_live { c.accent } else { c.text_muted };
+                    ui.painter().circle_filled(dot_rect.center(), 3.0, dot_col);
 
-            for i in 0..bar_count {
-                let x = rect.left() + i as f32 * (bar_w + gap);
-                let amp = (self.vis_bars[i] * (rect.height() * 0.85)).clamp(3.0, rect.height());
-                let half_h = amp * 0.5;
+                    let src_label = if self.vis_snap.is_live {
+                        format!("{} • {:.1} kHz", self.vis_snap.active_backend, self.vis_snap.sample_rate as f32 / 1000.0)
+                    } else if matches!(self.vis_source, crate::visualizer::VisualizerSource::Auto | crate::visualizer::VisualizerSource::Procedural) {
+                        "SYNTH FALLBACK".to_string()
+                    } else {
+                        self.vis_snap.status_msg.clone()
+                    };
+                    ui.label(
+                        RichText::new(src_label)
+                            .monospace()
+                            .size(9.5)
+                            .color(if self.vis_snap.is_live { c.accent_hover } else { c.text_muted }),
+                    );
 
-                let bar_rect = Rect::from_min_max(
-                    Pos2::new(x, center_y - half_h),
-                    Pos2::new(x + bar_w, center_y + half_h),
-                );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mode_str = match self.visualizer_mode {
+                            VisualizerMode::Spectrum => "Spectrum",
+                            VisualizerMode::Waveform => "Wave",
+                            VisualizerMode::Off => "Off",
+                        };
+                        if themed_pill_button(ui, mode_str, Vec2::new(58.0, 18.0), "Switch visualizer mode (Spectrum / Wave)", &c).clicked() {
+                            self.visualizer_mode = match self.visualizer_mode {
+                                VisualizerMode::Spectrum => VisualizerMode::Waveform,
+                                VisualizerMode::Waveform => VisualizerMode::Spectrum,
+                                VisualizerMode::Off => VisualizerMode::Spectrum,
+                            };
+                        }
 
-                ui.painter().rect_filled(
-                    bar_rect,
-                    Rounding::same(bar_w * 0.5),
-                    bar_color,
-                );
+                        if self.vis_snap.is_live && self.vis_snap.peak_freq_hz > 0.0 {
+                            let peak_str = if self.vis_snap.peak_freq_hz >= 1000.0 {
+                                format!("{:.2} kHz", self.vis_snap.peak_freq_hz / 1000.0)
+                            } else {
+                                format!("{:.0} Hz", self.vis_snap.peak_freq_hz)
+                            };
+                            ui.label(RichText::new(peak_str).monospace().size(9.5).strong().color(c.text_secondary));
+                        } else if !self.vis_snap.is_live {
+                            if themed_pill_button(ui, "FFT Setup", Vec2::new(62.0, 18.0), "Configure Audio Loopback or MPD Stream", &c).clicked() {
+                                self.active_tab = ActiveTab::Outputs;
+                            }
+                        }
+                    });
+                });
 
-                // Crisp peak-hold indicators on active bars
-                if self.vis_peaks[i] > 0.04 {
-                    let peak_half = (self.vis_peaks[i] * (rect.height() * 0.44)).clamp(2.0, rect.height() * 0.48);
-                    let top_tick = Rect::from_min_size(Pos2::new(x, (center_y - peak_half - 1.5).max(rect.top())), Vec2::new(bar_w, 1.5));
-                    let bot_tick = Rect::from_min_size(Pos2::new(x, (center_y + peak_half).min(rect.bottom() - 1.5)), Vec2::new(bar_w, 1.5));
-                    ui.painter().rect_filled(top_tick, Rounding::same(0.5), peak_color);
-                    ui.painter().rect_filled(bot_tick, Rounding::same(0.5), peak_color);
+                ui.add_space(4.0);
+
+                let axis_h = if self.visualizer_mode == VisualizerMode::Spectrum && !is_compact { 14.0 } else { 0.0 };
+                let plot_h = (card_h - 42.0 - axis_h).max(40.0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(inner_w, plot_h), egui::Sense::hover());
+
+                let hover_info = if self.vis_snap.is_live {
+                    let peak_str = if self.vis_snap.peak_freq_hz >= 1000.0 {
+                        format!("{:.2} kHz", self.vis_snap.peak_freq_hz / 1000.0)
+                    } else {
+                        format!("{:.0} Hz", self.vis_snap.peak_freq_hz)
+                    };
+                    format!(
+                        "Real-time FFT (32 Hz - 16 kHz)\nSource: {} • {}\nPeak Frequency: {}",
+                        self.vis_snap.active_backend, self.vis_snap.status_msg, peak_str
+                    )
+                } else {
+                    format!(
+                        "Visualizer: {} ({})\nClick 'FFT Setup' or open Audio & DSP to connect a live stream",
+                        self.vis_source.short_label(),
+                        self.vis_snap.status_msg
+                    )
+                };
+                resp.on_hover_text(hover_info);
+
+                if self.visualizer_mode == VisualizerMode::Spectrum {
+                    // Subtle dB reference gridlines
+                    for frac in [0.25_f32, 0.5, 0.75] {
+                        let gy = rect.bottom() - rect.height() * frac;
+                        ui.painter().hline(
+                            rect.x_range(),
+                            gy,
+                            Stroke::new(0.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+                        );
+                    }
+                    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, c.border));
+
+                    let bar_count = self.vis_bars.len().max(1);
+                    let gap = 3.0;
+                    let bar_w = ((rect.width() - (gap * (bar_count as f32 - 1.0))) / bar_count as f32).max(2.0);
+                    let bar_color = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 210);
+                    let cap_color = c.accent_hover;
+
+                    for i in 0..bar_count {
+                        let x = rect.left() + i as f32 * (bar_w + gap);
+                        let amp = (self.vis_bars[i] * (rect.height() - 4.0)).clamp(2.0, rect.height());
+
+                        let bar_rect = Rect::from_min_max(
+                            Pos2::new(x, rect.bottom() - amp),
+                            Pos2::new(x + bar_w, rect.bottom()),
+                        );
+
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            Rounding { nw: 2.0, ne: 2.0, sw: 0.0, se: 0.0 },
+                            bar_color,
+                        );
+
+                        // Bright peak-hold needle above bar
+                        if self.vis_peaks[i] > 0.03 {
+                            let peak_h = (self.vis_peaks[i] * (rect.height() - 4.0)).clamp(2.0, rect.height());
+                            let peak_y = (rect.bottom() - peak_h - 2.0).max(rect.top());
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(Pos2::new(x, peak_y), Vec2::new(bar_w, 1.8)),
+                                Rounding::same(0.5),
+                                cap_color,
+                            );
+                        }
+                    }
+
+                    // Frequency Axis Scale (32 Hz .. 16 kHz logarithmic)
+                    if axis_h > 0.0 {
+                        let (axis_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, axis_h), egui::Sense::hover());
+                        let labels = [
+                            (0.0_f32, "32Hz", egui::Align2::LEFT_CENTER),
+                            (0.22, "125Hz", egui::Align2::CENTER_CENTER),
+                            (0.44, "500Hz", egui::Align2::CENTER_CENTER),
+                            (0.56, "1kHz", egui::Align2::CENTER_CENTER),
+                            (0.78, "4kHz", egui::Align2::CENTER_CENTER),
+                            (1.0, "16kHz", egui::Align2::RIGHT_CENTER),
+                        ];
+                        for (pct, txt, align) in labels {
+                            let lx = axis_rect.left() + pct * axis_rect.width();
+                            ui.painter().text(
+                                Pos2::new(lx, axis_rect.center().y + 1.0),
+                                align,
+                                txt,
+                                egui::FontId::monospace(9.0),
+                                c.text_muted,
+                            );
+                        }
+                    }
+                } else if self.visualizer_mode == VisualizerMode::Waveform {
+                    let center_y = rect.center().y;
+                    ui.painter().hline(
+                        rect.x_range(),
+                        center_y,
+                        Stroke::new(0.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+                    );
+
+                    let points_count = crate::visualizer::WAVEFORM_POINTS;
+                    let mut points: Vec<Pos2> = Vec::with_capacity(points_count);
+                    let mut points_mirror: Vec<Pos2> = Vec::with_capacity(points_count);
+                    let time = ui.input(|i| i.time) as f32;
+                    let is_playing = self.status.state == PlayState::Play;
+                    let max_idx = self.vis_bars.len().saturating_sub(1);
+
+                    let glow_color = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 45);
+                    let sharp_color = c.accent_hover;
+                    let sharp_mirror = Color32::from_rgba_unmultiplied(c.accent_hover.r(), c.accent_hover.g(), c.accent_hover.b(), 160);
+
+                    if self.vis_snap.is_live {
+                        for i in 0..points_count {
+                            let pct = i as f32 / (points_count - 1) as f32;
+                            let x = rect.left() + pct * rect.width();
+                            let sample = (self.vis_snap.waveform[i] * 1.45).clamp(-1.0, 1.0);
+                            let y = (center_y + sample * (rect.height() * 0.44)).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
+                            points.push(Pos2::new(x, y));
+                        }
+                        for window in points.windows(2) {
+                            ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
+                        }
+                        for window in points.windows(2) {
+                            ui.painter().line_segment([window[0], window[1]], Stroke::new(2.0_f32, sharp_color));
+                        }
+                    } else {
+                        for i in 0..points_count {
+                            let pct = i as f32 / (points_count - 1) as f32;
+                            let x = rect.left() + pct * rect.width();
+                            let bar_idx = if max_idx > 0 { ((pct * max_idx as f32) as usize).min(max_idx) } else { 0 };
+                            let dyn_amp = if !self.vis_bars.is_empty() { self.vis_bars[bar_idx] * (rect.height() * 0.40) } else { 0.0 };
+                            let ambient_amp = if is_playing { 3.5 } else { 2.0 };
+                            let amp = dyn_amp + ambient_amp;
+
+                            let wave1 = (pct * 10.0 - time * 3.5).sin();
+                            let wave2 = (pct * 20.0 + time * 5.0).sin() * 0.35;
+                            let offset = (wave1 + wave2) * amp;
+                            let y = (center_y + offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
+                            let y_mirror = (center_y - offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
+                            points.push(Pos2::new(x, y));
+                            points_mirror.push(Pos2::new(x, y_mirror));
+                        }
+
+                        for window in points.windows(2) {
+                            ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
+                        }
+                        for window in points_mirror.windows(2) {
+                            ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
+                        }
+                        for window in points.windows(2) {
+                            ui.painter().line_segment([window[0], window[1]], Stroke::new(2.0_f32, sharp_color));
+                        }
+                        for window in points_mirror.windows(2) {
+                            ui.painter().line_segment([window[0], window[1]], Stroke::new(1.5_f32, sharp_mirror));
+                        }
+                    }
                 }
-            }
-        } else if self.visualizer_mode == VisualizerMode::Waveform {
-            // Live PCM oscilloscope when real audio is active, otherwise procedural wave
-            let points_count = crate::visualizer::WAVEFORM_POINTS;
-            let mut points: Vec<Pos2> = Vec::with_capacity(points_count);
-            let mut points_mirror: Vec<Pos2> = Vec::with_capacity(points_count);
-            let time = ui.input(|i| i.time) as f32;
-            let is_playing = self.status.state == PlayState::Play;
-            let max_idx = self.vis_bars.len().saturating_sub(1);
-
-            let glow_color = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 45);
-            let sharp_color = c.accent_hover;
-            let sharp_mirror = Color32::from_rgba_unmultiplied(c.accent_hover.r(), c.accent_hover.g(), c.accent_hover.b(), 160);
-
-            if self.vis_snap.is_live {
-                for i in 0..points_count {
-                    let pct = i as f32 / (points_count - 1) as f32;
-                    let x = rect.left() + pct * rect.width();
-                    let sample = (self.vis_snap.waveform[i] * 1.45).clamp(-1.0, 1.0);
-                    let y = (center_y + sample * (rect.height() * 0.44)).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
-                    points.push(Pos2::new(x, y));
-                }
-                for window in points.windows(2) {
-                    ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
-                }
-                for window in points.windows(2) {
-                    ui.painter().line_segment([window[0], window[1]], Stroke::new(2.0_f32, sharp_color));
-                }
-            } else {
-                for i in 0..points_count {
-                    let pct = i as f32 / (points_count - 1) as f32;
-                    let x = rect.left() + pct * rect.width();
-                    let bar_idx = if max_idx > 0 { ((pct * max_idx as f32) as usize).min(max_idx) } else { 0 };
-                    let dyn_amp = if !self.vis_bars.is_empty() { self.vis_bars[bar_idx] * (rect.height() * 0.40) } else { 0.0 };
-                    let ambient_amp = if is_playing { 3.5 } else { 2.0 };
-                    let amp = dyn_amp + ambient_amp;
-
-                    let wave1 = (pct * 10.0 - time * 3.5).sin();
-                    let wave2 = (pct * 20.0 + time * 5.0).sin() * 0.35;
-                    let offset = (wave1 + wave2) * amp;
-                    let y = (center_y + offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
-                    let y_mirror = (center_y - offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
-                    points.push(Pos2::new(x, y));
-                    points_mirror.push(Pos2::new(x, y_mirror));
-                }
-
-                // Outer soft glow passes
-                for window in points.windows(2) {
-                    ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
-                }
-                for window in points_mirror.windows(2) {
-                    ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
-                }
-
-                // Sharp neon lines
-                for window in points.windows(2) {
-                    ui.painter().line_segment([window[0], window[1]], Stroke::new(2.0_f32, sharp_color));
-                }
-                for window in points_mirror.windows(2) {
-                    ui.painter().line_segment([window[0], window[1]], Stroke::new(1.5_f32, sharp_mirror));
-                }
-            }
-        }
+            });
     }
 
     fn render_artists(&mut self, ui: &mut egui::Ui) {
