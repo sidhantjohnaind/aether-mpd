@@ -5,6 +5,7 @@ mod mpd;
 mod smtc;
 mod taskbar;
 pub mod theme;
+pub mod visualizer;
 
 use app::MpdApp;
 use eframe::egui;

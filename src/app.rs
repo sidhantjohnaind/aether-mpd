@@ -78,6 +78,8 @@ pub struct SavedWindowState {
     pub custom_accent: Option<[u8; 3]>,
     pub sidebar_collapsed: bool,
     pub line_bar_dock: LineBarDock,
+    pub vis_source: crate::visualizer::VisualizerSource,
+    pub vis_stream_url: String,
 }
 
 impl Default for SavedWindowState {
@@ -98,6 +100,8 @@ impl Default for SavedWindowState {
             custom_accent: Some([139, 92, 246]),
             sidebar_collapsed: false,
             line_bar_dock: LineBarDock::AboveTaskbar,
+            vis_source: crate::visualizer::VisualizerSource::Auto,
+            vis_stream_url: String::new(),
         }
     }
 }
@@ -258,6 +262,12 @@ pub fn load_window_state() -> SavedWindowState {
                         }
                     }
                 }
+                "vis_source" => {
+                    state.vis_source = crate::visualizer::VisualizerSource::from_str(v);
+                }
+                "vis_stream_url" => {
+                    state.vis_stream_url = v.trim().to_string();
+                }
                 _ => {}
             }
         }
@@ -309,6 +319,10 @@ pub fn save_window_state_to_file(state: &SavedWindowState) {
     };
     out.push_str(&format!("dock_mode={}\n", dock_str));
     out.push_str(&format!("dock_above_taskbar={}\n", state.line_bar_dock != LineBarDock::Top));
+    out.push_str(&format!("vis_source={}\n", state.vis_source.as_str()));
+    if !state.vis_stream_url.trim().is_empty() {
+        out.push_str(&format!("vis_stream_url={}\n", state.vis_stream_url.trim()));
+    }
     let _ = std::fs::write(path, out);
 }
 
@@ -380,6 +394,11 @@ pub struct MpdApp {
     visualizer_mode: VisualizerMode,
     vis_peaks: [f32; 36],
     vis_bars: [f32; 36],
+    vis_source: crate::visualizer::VisualizerSource,
+    vis_stream_url: String,
+    vis_stream_draft: String,
+    vis_engine: crate::visualizer::VisualizerEngine,
+    vis_snap: crate::visualizer::VisualizerSnapshot,
 
     // UI Interactive helpers
     seeking_val: Option<f64>,
@@ -592,6 +611,15 @@ impl MpdApp {
             visualizer_mode: VisualizerMode::Waveform,
             vis_peaks: [0.0; 36],
             vis_bars: [0.0; 36],
+            vis_source: saved_win.vis_source,
+            vis_stream_url: saved_win.vis_stream_url.clone(),
+            vis_stream_draft: saved_win.vis_stream_url.clone(),
+            vis_engine: {
+                let mut eng = crate::visualizer::VisualizerEngine::new();
+                eng.configure(saved_win.vis_source, &saved_win.vis_stream_url);
+                eng
+            },
+            vis_snap: crate::visualizer::VisualizerSnapshot::default(),
 
             seeking_val: None,
             last_volume_before_mute: 35,
@@ -896,6 +924,8 @@ impl MpdApp {
             custom_accent: Some(current_accent),
             sidebar_collapsed: self.sidebar_collapsed,
             line_bar_dock: self.line_bar_dock,
+            vis_source: self.vis_source,
+            vis_stream_url: self.vis_stream_url.clone(),
         };
         if self.last_saved_state.as_ref() == Some(&state) {
             return;
@@ -1279,11 +1309,26 @@ impl MpdApp {
     }
 
     fn update_visualizer_physics(&mut self) {
-        let is_playing = self.status.state == PlayState::Play;
+        let desired_source = if self.visualizer_mode == VisualizerMode::Off {
+            crate::visualizer::VisualizerSource::Procedural
+        } else {
+            self.vis_source
+        };
+        self.vis_engine.configure(desired_source, &self.vis_stream_url);
+        self.vis_snap = self.vis_engine.snapshot();
+
+        let is_mpd_playing = self.status.state == PlayState::Play;
         let time = self.status.elapsed as f32;
+        let use_procedural_fallback = !self.vis_snap.is_live
+            && matches!(
+                self.vis_source,
+                crate::visualizer::VisualizerSource::Auto | crate::visualizer::VisualizerSource::Procedural
+            );
 
         for i in 0..36 {
-            let target = if is_playing {
+            let target = if self.vis_snap.is_live {
+                self.vis_snap.bands[i].clamp(0.0, 1.0)
+            } else if use_procedural_fallback && is_mpd_playing {
                 let freq = (i as f32 + 1.0) * 0.45;
                 let harmonic = (time * 5.0 * freq).sin() * 0.5 + 0.5;
                 let bass_boost = if i < 6 { 0.35 } else { 0.1 };
@@ -1293,18 +1338,19 @@ impl MpdApp {
                 0.0
             };
 
-            // Smooth attack and decay
+            // Fast attack and musical exponential decay
             if target > self.vis_bars[i] {
                 self.vis_bars[i] = target;
             } else {
-                self.vis_bars[i] = (self.vis_bars[i] - 0.04).max(0.0);
+                let decay = if self.vis_snap.is_live { 0.055 } else { 0.04 };
+                self.vis_bars[i] = (self.vis_bars[i] - decay).max(0.0);
             }
 
             // Peak hold with gravity
             if self.vis_bars[i] > self.vis_peaks[i] {
                 self.vis_peaks[i] = self.vis_bars[i];
             } else {
-                self.vis_peaks[i] = (self.vis_peaks[i] - 0.015).max(0.0);
+                self.vis_peaks[i] = (self.vis_peaks[i] - 0.012).max(0.0);
             }
         }
     }
@@ -3392,14 +3438,34 @@ impl MpdApp {
 
     fn render_visualizer(&self, ui: &mut egui::Ui) {
         let c = self.colors();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), egui::Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), egui::Sense::hover());
         let center_y = rect.center().y;
+
+        let hover_info = if self.vis_snap.is_live {
+            let peak_str = if self.vis_snap.peak_freq_hz >= 1000.0 {
+                format!("{:.2} kHz", self.vis_snap.peak_freq_hz / 1000.0)
+            } else {
+                format!("{:.0} Hz", self.vis_snap.peak_freq_hz)
+            };
+            format!(
+                "Real-time FFT (32 Hz - 16 kHz)\nSource: {} • {}\nPeak Frequency: {}",
+                self.vis_snap.active_backend, self.vis_snap.status_msg, peak_str
+            )
+        } else {
+            format!(
+                "Visualizer: {} ({})\nConfigure real FFT source in Audio & DSP",
+                self.vis_source.short_label(),
+                self.vis_snap.status_msg
+            )
+        };
+        resp.on_hover_text(hover_info);
 
         if self.visualizer_mode == VisualizerMode::Spectrum {
             let bar_count = self.vis_bars.len().max(1);
             let gap = 3.0;
             let bar_w = ((rect.width() - (gap * (bar_count as f32 - 1.0))) / bar_count as f32).max(2.0);
             let bar_color = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 200);
+            let peak_color = c.accent_hover;
 
             for i in 0..bar_count {
                 let x = rect.left() + i as f32 * (bar_w + gap);
@@ -3416,51 +3482,76 @@ impl MpdApp {
                     Rounding::same(bar_w * 0.5),
                     bar_color,
                 );
+
+                // Crisp peak-hold indicators on active bars
+                if self.vis_peaks[i] > 0.04 {
+                    let peak_half = (self.vis_peaks[i] * (rect.height() * 0.44)).clamp(2.0, rect.height() * 0.48);
+                    let top_tick = Rect::from_min_size(Pos2::new(x, (center_y - peak_half - 1.5).max(rect.top())), Vec2::new(bar_w, 1.5));
+                    let bot_tick = Rect::from_min_size(Pos2::new(x, (center_y + peak_half).min(rect.bottom() - 1.5)), Vec2::new(bar_w, 1.5));
+                    ui.painter().rect_filled(top_tick, Rounding::same(0.5), peak_color);
+                    ui.painter().rect_filled(bot_tick, Rounding::same(0.5), peak_color);
+                }
             }
         } else if self.visualizer_mode == VisualizerMode::Waveform {
-            // Clean floating luminous dual-mirrored oscilloscope wave (zero solid polygon bottom fill)
-            let points_count = 64;
+            // Live PCM oscilloscope when real audio is active, otherwise procedural wave
+            let points_count = crate::visualizer::WAVEFORM_POINTS;
             let mut points: Vec<Pos2> = Vec::with_capacity(points_count);
             let mut points_mirror: Vec<Pos2> = Vec::with_capacity(points_count);
             let time = ui.input(|i| i.time) as f32;
             let is_playing = self.status.state == PlayState::Play;
             let max_idx = self.vis_bars.len().saturating_sub(1);
 
-            for i in 0..points_count {
-                let pct = i as f32 / (points_count - 1) as f32;
-                let x = rect.left() + pct * rect.width();
-                let bar_idx = if max_idx > 0 { ((pct * max_idx as f32) as usize).min(max_idx) } else { 0 };
-                let dyn_amp = if !self.vis_bars.is_empty() { self.vis_bars[bar_idx] * (rect.height() * 0.40) } else { 0.0 };
-                let ambient_amp = if is_playing { 3.5 } else { 2.0 };
-                let amp = dyn_amp + ambient_amp;
-
-                let wave1 = (pct * 10.0 - time * 3.5).sin();
-                let wave2 = (pct * 20.0 + time * 5.0).sin() * 0.35;
-                let offset = (wave1 + wave2) * amp;
-                let y = (center_y + offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
-                let y_mirror = (center_y - offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
-                points.push(Pos2::new(x, y));
-                points_mirror.push(Pos2::new(x, y_mirror));
-            }
-
             let glow_color = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 45);
             let sharp_color = c.accent_hover;
             let sharp_mirror = Color32::from_rgba_unmultiplied(c.accent_hover.r(), c.accent_hover.g(), c.accent_hover.b(), 160);
 
-            // Outer soft glow passes
-            for window in points.windows(2) {
-                ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
-            }
-            for window in points_mirror.windows(2) {
-                ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
-            }
+            if self.vis_snap.is_live {
+                for i in 0..points_count {
+                    let pct = i as f32 / (points_count - 1) as f32;
+                    let x = rect.left() + pct * rect.width();
+                    let sample = (self.vis_snap.waveform[i] * 1.45).clamp(-1.0, 1.0);
+                    let y = (center_y + sample * (rect.height() * 0.44)).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
+                    points.push(Pos2::new(x, y));
+                }
+                for window in points.windows(2) {
+                    ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
+                }
+                for window in points.windows(2) {
+                    ui.painter().line_segment([window[0], window[1]], Stroke::new(2.0_f32, sharp_color));
+                }
+            } else {
+                for i in 0..points_count {
+                    let pct = i as f32 / (points_count - 1) as f32;
+                    let x = rect.left() + pct * rect.width();
+                    let bar_idx = if max_idx > 0 { ((pct * max_idx as f32) as usize).min(max_idx) } else { 0 };
+                    let dyn_amp = if !self.vis_bars.is_empty() { self.vis_bars[bar_idx] * (rect.height() * 0.40) } else { 0.0 };
+                    let ambient_amp = if is_playing { 3.5 } else { 2.0 };
+                    let amp = dyn_amp + ambient_amp;
 
-            // Sharp neon lines
-            for window in points.windows(2) {
-                ui.painter().line_segment([window[0], window[1]], Stroke::new(2.0_f32, sharp_color));
-            }
-            for window in points_mirror.windows(2) {
-                ui.painter().line_segment([window[0], window[1]], Stroke::new(1.5_f32, sharp_mirror));
+                    let wave1 = (pct * 10.0 - time * 3.5).sin();
+                    let wave2 = (pct * 20.0 + time * 5.0).sin() * 0.35;
+                    let offset = (wave1 + wave2) * amp;
+                    let y = (center_y + offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
+                    let y_mirror = (center_y - offset).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
+                    points.push(Pos2::new(x, y));
+                    points_mirror.push(Pos2::new(x, y_mirror));
+                }
+
+                // Outer soft glow passes
+                for window in points.windows(2) {
+                    ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
+                }
+                for window in points_mirror.windows(2) {
+                    ui.painter().line_segment([window[0], window[1]], Stroke::new(4.0_f32, glow_color));
+                }
+
+                // Sharp neon lines
+                for window in points.windows(2) {
+                    ui.painter().line_segment([window[0], window[1]], Stroke::new(2.0_f32, sharp_color));
+                }
+                for window in points_mirror.windows(2) {
+                    ui.painter().line_segment([window[0], window[1]], Stroke::new(1.5_f32, sharp_mirror));
+                }
             }
         }
     }
@@ -5099,7 +5190,122 @@ impl MpdApp {
                         });
                     });
 
-                ui.add_space(16.0);
+                ui.add_space(14.0);
+
+                // Real-Time FFT Visualizer Card (Option 1: Loopback, Option 2: MPD Stream)
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("FREQUENCY-ACCURATE FFT VISUALIZER").monospace().size(10.5).strong().color(c.text_muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let status_badge = if self.vis_snap.is_live {
+                            if self.vis_snap.peak_freq_hz > 0.0 {
+                                format!("LIVE • {} • Peak {:.0} Hz", self.vis_snap.active_backend, self.vis_snap.peak_freq_hz)
+                            } else {
+                                format!("LIVE • {}", self.vis_snap.active_backend)
+                            }
+                        } else {
+                            self.vis_snap.status_msg.clone()
+                        };
+                        themed_badge(ui, &status_badge, self.vis_snap.is_live, &c);
+                    });
+                });
+                ui.add_space(6.0);
+
+                egui::Frame::none()
+                    .fill(c.bg_recessed)
+                    .rounding(Rounding::same(8.0))
+                    .stroke(Stroke::new(1.0_f32, c.border))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            ui.label(RichText::new("Source:").size(12.0).color(c.text_secondary));
+                            for src in [
+                                crate::visualizer::VisualizerSource::Auto,
+                                crate::visualizer::VisualizerSource::MpdStream,
+                                crate::visualizer::VisualizerSource::SystemLoopback,
+                                crate::visualizer::VisualizerSource::Procedural,
+                            ] {
+                                let active = self.vis_source == src;
+                                let btn_w = match src {
+                                    crate::visualizer::VisualizerSource::Auto => 54.0,
+                                    crate::visualizer::VisualizerSource::MpdStream => 92.0,
+                                    crate::visualizer::VisualizerSource::SystemLoopback => 78.0,
+                                    crate::visualizer::VisualizerSource::Procedural => 82.0,
+                                };
+                                let clicked = if active {
+                                    accent_pill_button(ui, src.short_label(), Vec2::new(btn_w, 24.0), src.label(), &c).clicked()
+                                } else {
+                                    themed_pill_button(ui, src.short_label(), Vec2::new(btn_w, 24.0), src.label(), &c).clicked()
+                                };
+                                if clicked && !active {
+                                    self.vis_source = src;
+                                    self.vis_engine.configure(src, &self.vis_stream_url);
+                                    self.save_window_state();
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("MPD Stream:").size(12.0).color(c.text_secondary));
+
+                            let default_http = format!("http://{}:8000", self.host.trim());
+                            let hint_txt = format!("e.g. {} or tcp://{}:8001", default_http, self.host.trim());
+                            let btn_reserve = 178.0;
+                            let input_w = (ui.available_width() - btn_reserve).max(120.0);
+
+                            let mut apply_stream = false;
+                            egui::Frame::none()
+                                .fill(c.bg_card)
+                                .rounding(Rounding::same(6.0))
+                                .stroke(Stroke::new(1.0_f32, c.border))
+                                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                                .show(ui, |ui| {
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(&mut self.vis_stream_draft)
+                                            .desired_width(input_w)
+                                            .hint_text(hint_txt)
+                                            .font(egui::FontId::monospace(11.0))
+                                            .text_color(c.text_primary)
+                                            .frame(false),
+                                    );
+                                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        apply_stream = true;
+                                    }
+                                });
+
+                            if accent_pill_button(ui, "Apply", Vec2::new(56.0, 24.0), "Connect FFT analyzer to MPD audio stream", &c).clicked() {
+                                apply_stream = true;
+                            }
+                            if themed_pill_button(ui, "Use :8000", Vec2::new(72.0, 24.0), "Fill MPD httpd stream URL from connected host", &c).clicked() {
+                                self.vis_stream_draft = default_http;
+                                apply_stream = true;
+                            }
+
+                            if apply_stream {
+                                self.vis_stream_url = self.vis_stream_draft.trim().to_string();
+                                if !self.vis_stream_url.is_empty()
+                                    && self.vis_source == crate::visualizer::VisualizerSource::Procedural
+                                {
+                                    self.vis_source = crate::visualizer::VisualizerSource::MpdStream;
+                                }
+                                self.vis_engine.configure(self.vis_source, &self.vis_stream_url);
+                                self.save_window_state();
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Server mpd.conf hint (Option 2): add audio_output { type \"httpd\"; name \"FFT Stream\"; encoder \"wave\"; port \"8000\"; format \"44100:16:2\"; always_on \"yes\"; } or FIFO/socat TCP.")
+                                .monospace()
+                                .size(10.0)
+                                .color(c.text_muted),
+                        );
+                    });
+
+                ui.add_space(14.0);
 
                 // Audio Output Sinks
                 ui.label(RichText::new("OUTPUT DEVICES").monospace().size(10.5).strong().color(c.text_muted));

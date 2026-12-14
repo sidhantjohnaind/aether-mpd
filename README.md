@@ -42,7 +42,10 @@ curl -fsSL https://raw.githubusercontent.com/sidhantjohnaind/aether-mpd/main/ins
 
 ## Features
 
-- **Now Playing & Queue**: Responsive cover art streamed via MPD `albumart` / `readpicture`, live audio telemetry badge (sample rate, bit depth, channels, bitrate, format), animated Spectrum/Waveform visualizer, queue search, track reordering, locate current track, shuffle, and batch queue actions.
+- **Now Playing & Queue**: Responsive cover art streamed via MPD `albumart` / `readpicture`, live audio telemetry badge (sample rate, bit depth, channels, bitrate, format), queue search, track reordering, locate current track, shuffle, and batch queue actions.
+- **Frequency-Accurate Real-Time Visualizer**: 2048-point Hann-windowed FFT (`rustfft`) mapped logarithmically across **36 frequency bands (32 Hz – 16 kHz)** with peak-hold needles and live time-domain oscilloscope waveforms:
+  - **System Audio Loopback**: WASAPI Loopback on Windows (`cpal`) and PulseAudio/PipeWire monitor (`parec` / `pw-cat`) on Linux.
+  - **MPD Audio Stream**: Direct HTTP (`httpd` WAV/PCM), raw TCP PCM (`socat`/Snapcast), or Unix FIFO (`/tmp/mpd.fifo`) analysis for remote MPD servers, with automatic procedural fallback.
 - **Library Browsing**: 3-tier **Artists -> Albums -> Tracks** view, dedicated **Albums** grid, **File Explorer** directory navigator, **Stored Playlists** manager, and live **Search Library**.
 - **Audio, DSP & Diagnostics**: Multi-output toggle control, crossfade & ReplayGain settings, **8 built-in color themes** (Emerald Dark, Cyber Neon, Nordic Frost, Rose Pine, OLED Black, Synthwave Sunset, Gruvbox Dark, Custom Accent), server telemetry, and an interactive **Raw MPD Console**.
 - **Dual Mini-Player Modes**:
