@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(any(not(target_os = "windows"), test))]
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -225,29 +225,30 @@ impl FftAnalyzer {
                 let m1 = self.buffer[idx0 + 1].norm() * scale;
                 m0 * (1.0 - frac) + m1 * frac
             } else {
-                let mut peak = 0.0_f32;
+                // RMS power density across band bins prevents high-frequency bin-spike fizz
                 let mut sum_sq = 0.0_f32;
                 let mut count = 0usize;
                 for k in k_start..=k_end.min(nyquist_bins - 1) {
                     let m = self.buffer[k].norm() * scale;
-                    if m > peak {
-                        peak = m;
-                    }
                     sum_sq += m * m;
                     count += 1;
                 }
-                let band_rms = if count > 0 { (sum_sq / count as f32).sqrt() } else { 0.0 };
-                0.65 * peak + 0.35 * band_rms
+                if count > 0 {
+                    (sum_sq / count as f32).sqrt()
+                } else {
+                    0.0
+                }
             };
 
-            // Gentle pink-noise tilt compensation (+3 dB/oct relative to 1 kHz)
+            // Gentle pink-noise tilt compensation (+1.8 dB/oct relative to 750 Hz)
             let center_hz = (lo_hz * hi_hz).sqrt();
-            let tilt = (center_hz / 1000.0).clamp(0.03, 16.0).powf(0.28);
+            let tilt = (center_hz / 750.0).clamp(0.04, 20.0).powf(0.14);
             let compensated = (mag * tilt).max(1e-6);
 
-            // Map -62 dB .. -6 dB cleanly into 0.0 .. 1.0
+            // Map -56 dB .. -8 dB into 0.0 .. 1.0 with slight expansion for crisp contrast
             let db = 20.0 * compensated.log10();
-            bands[b] = ((db + 62.0) / 56.0).clamp(0.0, 1.0);
+            let norm = ((db + 56.0) / 48.0).clamp(0.0, 1.0);
+            bands[b] = norm.powf(1.15);
         }
 
         // Trigger-stabilized time-domain waveform capture (last 512 samples)
@@ -294,6 +295,8 @@ pub struct VisualizerEngine {
     worker: Option<JoinHandle<()>>,
     active_source: VisualizerSource,
     active_url: String,
+    sync_delay_ms: Arc<AtomicI32>,
+    flush_gen: Arc<AtomicU64>,
     initialized: bool,
 }
 
@@ -305,8 +308,18 @@ impl VisualizerEngine {
             worker: None,
             active_source: VisualizerSource::Auto,
             active_url: String::new(),
+            sync_delay_ms: Arc::new(AtomicI32::new(550)),
+            flush_gen: Arc::new(AtomicU64::new(0)),
             initialized: false,
         }
+    }
+
+    pub fn set_sync_delay_ms(&self, ms: i32) {
+        self.sync_delay_ms.store(ms.clamp(80, 2000), Ordering::Relaxed);
+    }
+
+    pub fn flush_stream(&self) {
+        self.flush_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn configure(&mut self, source: VisualizerSource, stream_url: &str) {
@@ -333,9 +346,11 @@ impl VisualizerEngine {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
         let shared_clone = self.shared.clone();
+        let sync_clone = self.sync_delay_ms.clone();
+        let flush_clone = self.flush_gen.clone();
 
         let handle = thread::spawn(move || {
-            run_worker(source, url_trimmed, stop_clone, shared_clone);
+            run_worker(source, url_trimmed, stop_clone, shared_clone, sync_clone, flush_clone);
         });
 
         self.stop_flag = Some(stop);
@@ -378,6 +393,8 @@ fn run_worker(
     stream_url: String,
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<VisualizerSnapshot>>,
+    sync_delay_ms: Arc<AtomicI32>,
+    flush_gen: Arc<AtomicU64>,
 ) {
     let mut analyzer = FftAnalyzer::new(shared.clone());
 
@@ -389,7 +406,7 @@ fn run_worker(
                     sleep_interruptible(&stop, Duration::from_millis(600));
                     continue;
                 }
-                if let Err(err) = run_mpd_stream(&stream_url, &stop, &mut analyzer, &shared) {
+                if let Err(err) = run_mpd_stream(&stream_url, &stop, &mut analyzer, &shared, &sync_delay_ms, &flush_gen) {
                     update_status(&shared, "MPD Stream", &err, false);
                 }
                 sleep_interruptible(&stop, Duration::from_millis(1200));
@@ -403,7 +420,7 @@ fn run_worker(
             VisualizerSource::Auto => {
                 // Try Option 2 (MPD Stream) first when user configured a stream URL
                 if !stream_url.is_empty() {
-                    if let Ok(()) = run_mpd_stream(&stream_url, &stop, &mut analyzer, &shared) {
+                    if let Ok(()) = run_mpd_stream(&stream_url, &stop, &mut analyzer, &shared, &sync_delay_ms, &flush_gen) {
                         continue;
                     }
                     if stop.load(Ordering::Relaxed) {
@@ -599,7 +616,8 @@ fn run_system_loopback(
         match stdout.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                decode_pcm_bytes(&buf[..n], fmt, &mut carry, analyzer, tool_name);
+                let mono = decode_pcm_bytes(&buf[..n], fmt, &mut carry);
+                analyzer.push_samples(&mono, fmt.sample_rate, tool_name);
             }
             Err(_) => break,
         }
@@ -614,27 +632,144 @@ fn run_system_loopback(
 // Option 2: MPD Stream Reader (HTTP WAV/PCM, Raw TCP PCM, Unix FIFO)
 // ============================================================================
 
+struct StreamRing {
+    samples: VecDeque<f32>,
+    sample_rate: u32,
+    backend: String,
+    last_push: Instant,
+    error: Option<String>,
+}
+
 fn run_mpd_stream(
     url: &str,
     stop: &AtomicBool,
     analyzer: &mut FftAnalyzer,
     shared: &Arc<Mutex<VisualizerSnapshot>>,
+    sync_delay_ms: &Arc<AtomicI32>,
+    flush_gen: &Arc<AtomicU64>,
 ) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.starts_with("http://") {
-        run_http_pcm_stream(trimmed, stop, analyzer, shared)
-    } else if trimmed.starts_with("tcp://") {
-        let addr = trimmed.trim_start_matches("tcp://");
-        run_tcp_pcm_stream(addr, stop, analyzer, shared)
-    } else if trimmed.starts_with("fifo://") || trimmed.starts_with('/') {
-        let path = trimmed.trim_start_matches("fifo://");
-        run_file_pcm_stream(path, stop, analyzer, shared)
-    } else if trimmed.contains(':') {
-        // Bare host:port defaults to HTTP stream (standard MPD httpd)
-        run_http_pcm_stream(&format!("http://{}", trimmed), stop, analyzer, shared)
-    } else {
-        Err("Invalid stream URL (use http://host:8000 or tcp://host:8001)".to_string())
-    }
+    let trimmed = url.trim().to_string();
+    let ring = Arc::new(Mutex::new(StreamRing {
+        samples: VecDeque::with_capacity(96_000),
+        sample_rate: 44100,
+        backend: "MPD Stream".to_string(),
+        last_push: Instant::now(),
+        error: None,
+    }));
+
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = local_stop.clone();
+    let reader_ring = ring.clone();
+    let reader_shared = shared.clone();
+
+    let reader_thread = thread::spawn(move || {
+        let res = if trimmed.starts_with("http://") {
+            run_http_pcm_stream(&trimmed, &reader_stop, &reader_ring, &reader_shared)
+        } else if trimmed.starts_with("tcp://") {
+            let addr = trimmed.trim_start_matches("tcp://");
+            run_tcp_pcm_stream(addr, &reader_stop, &reader_ring, &reader_shared)
+        } else if trimmed.starts_with("fifo://") || trimmed.starts_with('/') {
+            let path = trimmed.trim_start_matches("fifo://");
+            run_file_pcm_stream(path, &reader_stop, &reader_ring, &reader_shared)
+        } else if trimmed.contains(':') {
+            run_http_pcm_stream(&format!("http://{}", trimmed), &reader_stop, &reader_ring, &reader_shared)
+        } else {
+            Err("Invalid stream URL (use http://host:8000 or tcp://host:8001)".to_string())
+        };
+        if let Err(err) = res {
+            if let Ok(mut g) = reader_ring.lock() {
+                g.error = Some(err);
+            }
+        }
+    });
+
+    // Sample-clock pacer: smooths TCP page bursts (~500ms chunks from MPD httpd) into steady 1.00x audio timing
+    let mut last_tick = Instant::now();
+    let mut priming = true;
+    let mut seen_flush = flush_gen.load(Ordering::Relaxed);
+    let mut sample_accum = 0.0_f64;
+
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+
+        thread::sleep(Duration::from_millis(12));
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.001, 0.05);
+        last_tick = now;
+
+        let cur_flush = flush_gen.load(Ordering::Relaxed);
+        let delay_ms = sync_delay_ms.load(Ordering::Relaxed).clamp(80, 2000) as usize;
+
+        let mut sr = 44100u32;
+        let mut backend_name = String::new();
+        let mut drained: Vec<f32> = Vec::new();
+        let mut reader_err: Option<String> = None;
+        let mut idle_silent = false;
+
+        if let Ok(mut g) = ring.lock() {
+            if let Some(ref e) = g.error {
+                reader_err = Some(e.clone());
+            } else {
+                sr = g.sample_rate.max(8000);
+                backend_name = g.backend.clone();
+
+                if cur_flush != seen_flush {
+                    seen_flush = cur_flush;
+                    let keep = (sr as usize * 100) / 1000;
+                    if g.samples.len() > keep {
+                        let drop_n = g.samples.len() - keep;
+                        g.samples.drain(..drop_n);
+                    }
+                    priming = false;
+                }
+
+                let target_samples = (sr as usize * delay_ms) / 1000;
+                let max_samples = target_samples + (sr as usize * 700) / 1000;
+                if g.samples.len() > max_samples {
+                    let drop_n = g.samples.len() - target_samples;
+                    g.samples.drain(..drop_n);
+                }
+
+                if priming {
+                    if g.samples.len() >= target_samples {
+                        priming = false;
+                    } else if now.duration_since(g.last_push) > Duration::from_millis(600) && !g.samples.is_empty() {
+                        priming = false;
+                    }
+                }
+
+                if !priming {
+                    sample_accum += sr as f64 * dt;
+                    let want = (sample_accum.floor() as usize).min(4096);
+                    sample_accum -= want as f64;
+                    let take = want.min(g.samples.len());
+                    if take > 0 {
+                        drained.extend(g.samples.drain(..take));
+                    } else if now.duration_since(g.last_push) > Duration::from_millis(140) {
+                        idle_silent = true;
+                        priming = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = reader_err {
+            break Err(err);
+        }
+
+        if !drained.is_empty() {
+            analyzer.push_samples(&drained, sr, &backend_name);
+        } else if idle_silent {
+            let zeros = [0.0_f32; 512];
+            analyzer.push_samples(&zeros, sr, &backend_name);
+        }
+    };
+
+    local_stop.store(true, Ordering::SeqCst);
+    let _ = reader_thread.join();
+    result
 }
 
 fn connect_with_timeout(host_port: &str, timeout: Duration) -> Result<TcpStream, String> {
@@ -645,14 +780,33 @@ fn connect_with_timeout(host_port: &str, timeout: Duration) -> Result<TcpStream,
     let addr = addrs.first().ok_or_else(|| format!("Cannot resolve {}", host_port))?;
     let stream = TcpStream::connect_timeout(addr, timeout)
         .map_err(|e| format!("Stream offline ({}): {}", host_port, e))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
     Ok(stream)
+}
+
+fn push_to_ring(ring: &Arc<Mutex<StreamRing>>, samples: &[f32], sample_rate: u32, backend: &str) {
+    if samples.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = ring.lock() {
+        g.sample_rate = sample_rate;
+        g.backend = backend.to_string();
+        g.last_push = Instant::now();
+        let cap = (sample_rate as usize) * 3;
+        for &s in samples {
+            if g.samples.len() >= cap {
+                g.samples.pop_front();
+            }
+            g.samples.push_back(s);
+        }
+    }
 }
 
 fn run_http_pcm_stream(
     url: &str,
     stop: &AtomicBool,
-    analyzer: &mut FftAnalyzer,
+    ring: &Arc<Mutex<StreamRing>>,
     shared: &Arc<Mutex<VisualizerSnapshot>>,
 ) -> Result<(), String> {
     let rest = url.trim_start_matches("http://");
@@ -707,22 +861,23 @@ fn run_http_pcm_stream(
     update_status(
         shared,
         "MPD HTTP",
-        &format!("Streaming {} Hz", fmt.sample_rate),
+        &format!("Buffering {} Hz", fmt.sample_rate),
         false,
     );
 
     let mut carry = Vec::new();
     if !header_probe.is_empty() {
-        decode_pcm_bytes(&header_probe, fmt, &mut carry, analyzer, "MPD HTTP");
+        let mono = decode_pcm_bytes(&header_probe, fmt, &mut carry);
+        push_to_ring(ring, &mono, fmt.sample_rate, "MPD HTTP");
     }
 
-    stream_pcm_loop(&mut reader, is_chunked, fmt, stop, &mut carry, analyzer, "MPD HTTP")
+    stream_pcm_loop(&mut reader, is_chunked, fmt, stop, &mut carry, ring, "MPD HTTP")
 }
 
 fn run_tcp_pcm_stream(
     addr: &str,
     stop: &AtomicBool,
-    analyzer: &mut FftAnalyzer,
+    ring: &Arc<Mutex<StreamRing>>,
     shared: &Arc<Mutex<VisualizerSnapshot>>,
 ) -> Result<(), String> {
     update_status(shared, "TCP PCM", &format!("Connecting {}", addr), false);
@@ -731,19 +886,20 @@ fn run_tcp_pcm_stream(
 
     let mut leftover = Vec::new();
     let fmt = probe_wav_header(&mut reader, false, &mut leftover, stop);
-    update_status(shared, "TCP PCM", &format!("Streaming {} Hz", fmt.sample_rate), false);
+    update_status(shared, "TCP PCM", &format!("Buffering {} Hz", fmt.sample_rate), false);
 
     let mut carry = Vec::new();
     if !leftover.is_empty() {
-        decode_pcm_bytes(&leftover, fmt, &mut carry, analyzer, "TCP PCM");
+        let mono = decode_pcm_bytes(&leftover, fmt, &mut carry);
+        push_to_ring(ring, &mono, fmt.sample_rate, "TCP PCM");
     }
-    stream_pcm_loop(&mut reader, false, fmt, stop, &mut carry, analyzer, "TCP PCM")
+    stream_pcm_loop(&mut reader, false, fmt, stop, &mut carry, ring, "TCP PCM")
 }
 
 fn run_file_pcm_stream(
     path: &str,
     stop: &AtomicBool,
-    analyzer: &mut FftAnalyzer,
+    ring: &Arc<Mutex<StreamRing>>,
     shared: &Arc<Mutex<VisualizerSnapshot>>,
 ) -> Result<(), String> {
     update_status(shared, "MPD FIFO", &format!("Opening {}", path), false);
@@ -751,7 +907,7 @@ fn run_file_pcm_stream(
     let mut reader = BufReader::new(file);
     let fmt = PcmFormat::default();
     let mut carry = Vec::new();
-    stream_pcm_loop(&mut reader, false, fmt, stop, &mut carry, analyzer, "MPD FIFO")
+    stream_pcm_loop(&mut reader, false, fmt, stop, &mut carry, ring, "MPD FIFO")
 }
 
 fn read_stream_chunk<R: BufRead>(
@@ -906,25 +1062,24 @@ fn stream_pcm_loop<R: BufRead>(
     fmt: PcmFormat,
     stop: &AtomicBool,
     carry: &mut Vec<u8>,
-    analyzer: &mut FftAnalyzer,
+    ring: &Arc<Mutex<StreamRing>>,
     backend: &str,
 ) -> Result<(), String> {
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 4096];
     let mut chunk_rem = 0usize;
 
     while !stop.load(Ordering::Relaxed) {
         match read_stream_chunk(reader, is_chunked, &mut buf, &mut chunk_rem) {
             Ok(0) => return Err("Stream closed by server".to_string()),
             Ok(n) => {
-                decode_pcm_bytes(&buf[..n], fmt, carry, analyzer, backend);
+                let mono = decode_pcm_bytes(&buf[..n], fmt, carry);
+                push_to_ring(ring, &mono, fmt.sample_rate, backend);
             }
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                // Timeout while MPD paused/stopped: feed gentle zeros so spectrum decays cleanly
-                let zeros = [0.0_f32; 512];
-                analyzer.push_samples(&zeros, fmt.sample_rate, backend);
+                continue;
             }
             Err(e) => return Err(format!("Stream read error: {}", e)),
         }
@@ -936,9 +1091,7 @@ fn decode_pcm_bytes(
     bytes: &[u8],
     fmt: PcmFormat,
     carry: &mut Vec<u8>,
-    analyzer: &mut FftAnalyzer,
-    backend: &str,
-) {
+) -> Vec<f32> {
     carry.extend_from_slice(bytes);
 
     let bytes_per_sample = match fmt.bits_per_sample {
@@ -952,7 +1105,7 @@ fn decode_pcm_bytes(
     let frame_bytes = bytes_per_sample * channels;
     let complete_frames = carry.len() / frame_bytes;
     if complete_frames == 0 {
-        return;
+        return Vec::new();
     }
 
     let consumed = complete_frames * frame_bytes;
@@ -983,7 +1136,7 @@ fn decode_pcm_bytes(
     }
 
     carry.drain(..consumed);
-    analyzer.push_samples(&mono, fmt.sample_rate, backend);
+    mono
 }
 
 #[cfg(test)]

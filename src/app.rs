@@ -80,6 +80,7 @@ pub struct SavedWindowState {
     pub line_bar_dock: LineBarDock,
     pub vis_source: crate::visualizer::VisualizerSource,
     pub vis_stream_url: String,
+    pub vis_sync_ms: i32,
 }
 
 impl Default for SavedWindowState {
@@ -102,6 +103,7 @@ impl Default for SavedWindowState {
             line_bar_dock: LineBarDock::AboveTaskbar,
             vis_source: crate::visualizer::VisualizerSource::Auto,
             vis_stream_url: String::new(),
+            vis_sync_ms: 550,
         }
     }
 }
@@ -268,6 +270,11 @@ pub fn load_window_state() -> SavedWindowState {
                 "vis_stream_url" => {
                     state.vis_stream_url = v.trim().to_string();
                 }
+                "vis_sync_ms" => {
+                    if let Ok(ms) = v.trim().parse::<i32>() {
+                        state.vis_sync_ms = ms.clamp(80, 2000);
+                    }
+                }
                 _ => {}
             }
         }
@@ -323,6 +330,7 @@ pub fn save_window_state_to_file(state: &SavedWindowState) {
     if !state.vis_stream_url.trim().is_empty() {
         out.push_str(&format!("vis_stream_url={}\n", state.vis_stream_url.trim()));
     }
+    out.push_str(&format!("vis_sync_ms={}\n", state.vis_sync_ms));
     let _ = std::fs::write(path, out);
 }
 
@@ -394,9 +402,11 @@ pub struct MpdApp {
     visualizer_mode: VisualizerMode,
     vis_peaks: [f32; 36],
     vis_bars: [f32; 36],
+    vis_wave_smooth: [f32; crate::visualizer::WAVEFORM_POINTS],
     vis_source: crate::visualizer::VisualizerSource,
     vis_stream_url: String,
     vis_stream_draft: String,
+    vis_sync_ms: i32,
     vis_engine: crate::visualizer::VisualizerEngine,
     vis_snap: crate::visualizer::VisualizerSnapshot,
 
@@ -611,11 +621,14 @@ impl MpdApp {
             visualizer_mode: VisualizerMode::Waveform,
             vis_peaks: [0.0; 36],
             vis_bars: [0.0; 36],
+            vis_wave_smooth: [0.0; crate::visualizer::WAVEFORM_POINTS],
             vis_source: saved_win.vis_source,
             vis_stream_url: saved_win.vis_stream_url.clone(),
             vis_stream_draft: saved_win.vis_stream_url.clone(),
+            vis_sync_ms: saved_win.vis_sync_ms,
             vis_engine: {
                 let mut eng = crate::visualizer::VisualizerEngine::new();
+                eng.set_sync_delay_ms(saved_win.vis_sync_ms);
                 eng.configure(saved_win.vis_source, &saved_win.vis_stream_url);
                 eng
             },
@@ -705,7 +718,11 @@ impl MpdApp {
                     } else {
                         self.current_art_texture = None;
                     }
+                    let song_changed = self.current_song.as_ref().map(|x| &x.file) != song.as_ref().map(|x| &x.file);
                     self.current_song = song;
+                    if song_changed {
+                        self.vis_engine.flush_stream();
+                    }
                 }
                 MpdEvent::AlbumArtLoaded { file, width, height, rgba } => {
                     self.in_flight_art.remove(&file);
@@ -938,6 +955,7 @@ impl MpdApp {
             line_bar_dock: self.line_bar_dock,
             vis_source: self.vis_source,
             vis_stream_url: self.vis_stream_url.clone(),
+            vis_sync_ms: self.vis_sync_ms,
         };
         if self.last_saved_state.as_ref() == Some(&state) {
             return;
@@ -1320,12 +1338,13 @@ impl MpdApp {
         }
     }
 
-    fn update_visualizer_physics(&mut self) {
+    fn update_visualizer_physics(&mut self, dt: f32) {
         let desired_source = if self.visualizer_mode == VisualizerMode::Off {
             crate::visualizer::VisualizerSource::Procedural
         } else {
             self.vis_source
         };
+        self.vis_engine.set_sync_delay_ms(self.vis_sync_ms);
         self.vis_engine.configure(desired_source, &self.vis_stream_url);
         self.vis_snap = self.vis_engine.snapshot();
 
@@ -1336,6 +1355,11 @@ impl MpdApp {
                 self.vis_source,
                 crate::visualizer::VisualizerSource::Auto | crate::visualizer::VisualizerSource::Procedural
             );
+
+        // Smooth frame-rate independent ballistics (prevents single-frame fizz/shimmer)
+        let alpha_up = 1.0 - (-dt / 0.024).exp();
+        let alpha_down = 1.0 - (-dt / 0.145).exp();
+        let peak_drop = 0.42 * dt;
 
         for i in 0..36 {
             let target = if self.vis_snap.is_live {
@@ -1350,20 +1374,23 @@ impl MpdApp {
                 0.0
             };
 
-            // Fast attack and musical exponential decay
-            if target > self.vis_bars[i] {
-                self.vis_bars[i] = target;
-            } else {
-                let decay = if self.vis_snap.is_live { 0.055 } else { 0.04 };
-                self.vis_bars[i] = (self.vis_bars[i] - decay).max(0.0);
-            }
+            let prev = self.vis_bars[i];
+            let alpha = if target > prev { alpha_up } else { alpha_down };
+            self.vis_bars[i] = (prev + (target - prev) * alpha).clamp(0.0, 1.0);
 
-            // Peak hold with gravity
+            // Peak hold with smooth gravity
             if self.vis_bars[i] > self.vis_peaks[i] {
                 self.vis_peaks[i] = self.vis_bars[i];
             } else {
-                self.vis_peaks[i] = (self.vis_peaks[i] - 0.012).max(0.0);
+                self.vis_peaks[i] = (self.vis_peaks[i] - peak_drop).max(0.0);
             }
+        }
+
+        // Gentle temporal smoothing for live oscilloscope waveform
+        let wave_alpha = 1.0 - (-dt / 0.020).exp();
+        for i in 0..crate::visualizer::WAVEFORM_POINTS {
+            let target_w = if self.vis_snap.is_live { self.vis_snap.waveform[i] } else { 0.0 };
+            self.vis_wave_smooth[i] += (target_w - self.vis_wave_smooth[i]) * wave_alpha;
         }
     }
 }
@@ -1599,9 +1626,11 @@ impl eframe::App for MpdApp {
             taskbar.update_progress(is_playing, is_paused, elapsed_secs, total_secs);
         }
 
-        self.update_visualizer_physics();
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.004, 0.05);
+        self.update_visualizer_physics(dt);
 
-        ctx.request_repaint_after(Duration::from_millis(if self.status.state == PlayState::Play { 33 } else { 100 }));
+        let active_repaint_ms = if self.status.state == PlayState::Play || self.vis_snap.is_live { 16 } else { 100 };
+        ctx.request_repaint_after(Duration::from_millis(active_repaint_ms));
 
         // Track and remember window positions when moved or resized
         let outer_rect = ctx.input(|i| i.viewport().outer_rect);
@@ -3506,6 +3535,19 @@ impl MpdApp {
                                 format!("{:.0} Hz", self.vis_snap.peak_freq_hz)
                             };
                             ui.label(RichText::new(peak_str).monospace().size(9.5).strong().color(c.text_secondary));
+                            if self.vis_snap.active_backend.contains("HTTP") || self.vis_snap.active_backend.contains("TCP") || self.vis_snap.active_backend.contains("FIFO") {
+                                if themed_pill_button(ui, "+", Vec2::new(18.0, 18.0), "Delay visualizer +25ms to match speakers", &c).clicked() {
+                                    self.vis_sync_ms = (self.vis_sync_ms + 25).min(2000);
+                                    self.vis_engine.set_sync_delay_ms(self.vis_sync_ms);
+                                    self.save_window_state();
+                                }
+                                ui.label(RichText::new(format!("{}ms", self.vis_sync_ms)).monospace().size(9.0).color(c.text_muted));
+                                if themed_pill_button(ui, "-", Vec2::new(18.0, 18.0), "Advance visualizer -25ms to match speakers", &c).clicked() {
+                                    self.vis_sync_ms = (self.vis_sync_ms - 25).max(80);
+                                    self.vis_engine.set_sync_delay_ms(self.vis_sync_ms);
+                                    self.save_window_state();
+                                }
+                            }
                         } else if !self.vis_snap.is_live {
                             if themed_pill_button(ui, "FFT Setup", Vec2::new(62.0, 18.0), "Configure Audio Loopback or MPD Stream", &c).clicked() {
                                 self.active_tab = ActiveTab::Outputs;
@@ -3629,7 +3671,7 @@ impl MpdApp {
                         for i in 0..points_count {
                             let pct = i as f32 / (points_count - 1) as f32;
                             let x = rect.left() + pct * rect.width();
-                            let sample = (self.vis_snap.waveform[i] * 1.45).clamp(-1.0, 1.0);
+                            let sample = (self.vis_wave_smooth[i] * 1.45).clamp(-1.0, 1.0);
                             let y = (center_y + sample * (rect.height() * 0.44)).clamp(rect.top() + 2.0, rect.bottom() - 2.0);
                             points.push(Pos2::new(x, y));
                         }
@@ -5410,6 +5452,23 @@ impl MpdApp {
                                     self.vis_source = crate::visualizer::VisualizerSource::MpdStream;
                                 }
                                 self.vis_engine.configure(self.vis_source, &self.vis_stream_url);
+                                self.save_window_state();
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(RichText::new("Stream Sync Buffer:").size(12.0).color(c.text_secondary));
+                            let slider = egui::Slider::new(&mut self.vis_sync_ms, 80..=2000).suffix(" ms");
+                            if ui.add(slider).changed() {
+                                self.vis_engine.set_sync_delay_ms(self.vis_sync_ms);
+                                self.save_window_state();
+                            }
+                            if themed_pill_button(ui, "Reset 550ms", Vec2::new(82.0, 22.0), "Reset MPD httpd sync buffer to default 550ms", &c).clicked() {
+                                self.vis_sync_ms = 550;
+                                self.vis_engine.set_sync_delay_ms(self.vis_sync_ms);
+                                self.vis_engine.flush_stream();
                                 self.save_window_state();
                             }
                         });
